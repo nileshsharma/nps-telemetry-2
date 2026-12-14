@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NurturePure Shield — S6 & PM2.5 Console</title>
+  <style>
+    :root { --bg:#0b1220; --card:#131c2e; --accent:#22c55e; --warn:#f59e0b; --danger:#ef4444; --text:#f1f5f9; --muted:#94a3b8; }
+    * { box-sizing:border-box; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+    body { margin:0; padding:16px; background:var(--bg); color:var(--text); max-width:760px; margin-inline:auto; }
+    header { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:16px; flex-wrap:wrap; }
+    h1 { font-size:1.2rem; margin:0; letter-spacing:0.4px; }
+    .badge { font-size:0.75rem; padding:4px 10px; border-radius:999px; background:#1e293b; color:var(--muted); display:inline-block; margin-top:4px; }
+    .badge.live { background:rgba(34,197,94,0.18); color:var(--accent); font-weight:600; }
+    button { background:#2563eb; color:#fff; border:none; padding:10px 14px; border-radius:10px; font-weight:600; cursor:pointer; font-size:0.9rem; }
+    button.secondary { background:#1e293b; color:var(--text); }
+    button.active-preset { background:#16a34a; color:#fff; }
+    button:disabled { opacity:0.45; cursor:not-allowed; }
+    .grid { display:grid; grid-template-columns:repeat(2,1fr); gap:12px; margin-bottom:14px; }
+    @media(min-width:600px){ .grid { grid-template-columns:repeat(4,1fr); } }
+    .card { background:var(--card); border:1px solid #1e293b; border-radius:14px; padding:14px; }
+    .label { font-size:0.72rem; color:var(--muted); text-transform:uppercase; letter-spacing:0.6px; }
+    .val { font-size:1.6rem; font-weight:700; margin-top:4px; }
+    .sub { font-size:0.78rem; color:var(--muted); margin-top:2px; }
+    .presets { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin:12px 0; }
+    .row { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
+    input[type=range] { width:100%; accent-color:var(--accent); margin-top:6px; }
+    canvas { width:100%; height:160px; background:#090f1a; border-radius:10px; display:block; }
+    .actions { display:flex; gap:10px; flex-wrap:wrap; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>NURTUREPURE SHIELD</h1>
+      <span id="statusBadge" class="badge">Disconnected</span>
+    </div>
+    <button id="connectBtn" onclick="connectBLE()">Connect NPS-Purifier-01</button>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <div class="label">PM2.5</div>
+      <div class="val" id="pm25Val">--</div>
+      <div class="sub" id="pmOtherSub">PM1: -- | PM10: --</div>
+    </div>
+    <div class="card">
+      <div class="label">Blower RPM</div>
+      <div class="val" id="rpmVal">--</div>
+      <div class="sub" id="lvlSub">Level: -- / 10</div>
+    </div>
+    <div class="card">
+      <div class="label">Est. CADR</div>
+      <div class="val" id="cadrVal">--</div>
+      <div class="sub" id="effSub">-- CADR/W</div>
+    </div>
+    <div class="card">
+      <div class="label">Est. Power</div>
+      <div class="val" id="pwrVal">--</div>
+      <div class="sub" id="ncSub">NC2.5: -- #/cm³</div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:14px;">
+    <div class="row">
+      <div>
+        <strong>CLOUDLINE S6 Speed Control</strong>
+        <div class="sub">Direct Level 0–10 PWM or Auto-CADR</div>
+      </div>
+      <button id="autoBtn" class="secondary" onclick="toggleAuto()" disabled>Auto-CADR: OFF</button>
+    </div>
+
+    <div class="presets">
+      <button class="secondary preset-btn" id="btn0" onclick="sendLevel(0)" disabled>Off (0)</button>
+      <button class="secondary preset-btn" id="btn3" onclick="sendLevel(3)" disabled>Speed 3</button>
+      <button class="secondary preset-btn" id="btn6" onclick="sendLevel(6)" disabled>Speed 6</button>
+      <button class="secondary preset-btn" id="btn9" onclick="sendLevel(9)" disabled>Speed 9</button>
+    </div>
+
+    <div>
+      <div class="row"><span class="label">Fine Level (0–10)</span><span id="sliderLabel">3 / 10</span></div>
+      <input type="range" id="levelSlider" min="0" max="10" step="1" value="3" disabled
+             oninput="document.getElementById('sliderLabel').innerText=this.value+' / 10'"
+             onchange="sendLevel(this.value)" />
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:14px;">
+    <div class="row" style="margin-bottom:8px;">
+      <span class="label">Live PM2.5 Decay Curve (Last 60s)</span>
+      <span class="sub" id="logCount">0 logged rows</span>
+    </div>
+    <canvas id="chart" width="700" height="160"></canvas>
+  </div>
+
+  <div class="actions">
+    <button class="secondary" id="syncBtn" onclick="requestFlashSync()" disabled>Sync Flash History</button>
+    <button class="secondary" onclick="downloadCSV()">Export CSV Log</button>
+  </div>
+
+<script>
+  const SERVICE_UUID   = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
+  const TELEMETRY_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
+  const CONTROL_UUID   = "82534301-1182-4a2b-9b10-001122334455";
+  const HISTORY_UUID   = "91827364-5566-7788-99aa-bbccddeeff00";
+
+  let bleDevice, controlChar, isAuto = false;
+  const pmHistory = [];
+  const csvRows = ["timestamp,source,pm1_0,pm2_5,pm10_0,nc2_5,rpm,watts,est_cadr,speed_level"];
+
+  async function connectBLE() {
+    try {
+      bleDevice = await navigator.bluetooth.requestDevice({
+        filters: [{ namePrefix: "NPS-" }],
+        optionalServices: [SERVICE_UUID]
+      });
+      bleDevice.addEventListener("gattserverdisconnected", onDisconnected);
+
+      const server = await bleDevice.gatt.connect();
+      const service = await server.getPrimaryService(SERVICE_UUID);
+
+      const telemChar = await service.getCharacteristic(TELEMETRY_UUID);
+      await telemChar.startNotifications();
+      telemChar.addEventListener("characteristicvaluechanged", handleLiveTelemetry);
+
+      const histChar = await service.getCharacteristic(HISTORY_UUID);
+      await histChar.startNotifications();
+      histChar.addEventListener("characteristicvaluechanged", handleHistoryPacket);
+
+      controlChar = await service.getCharacteristic(CONTROL_UUID);
+
+      document.getElementById("statusBadge").innerText = "Connected: " + bleDevice.name;
+      document.getElementById("statusBadge").classList.add("live");
+      setControlsDisabled(false);
+    } catch (err) {
+      alert("BLE Connection Error: " + err);
+    }
+  }
+
+  function setControlsDisabled(disabled) {
+    document.getElementById("autoBtn").disabled = disabled;
+    document.getElementById("levelSlider").disabled = disabled;
+    document.getElementById("syncBtn").disabled = disabled;
+    document.querySelectorAll(".preset-btn").forEach(b => b.disabled = disabled);
+  }
+
+  function onDisconnected() {
+    document.getElementById("statusBadge").innerText = "Disconnected";
+    document.getElementById("statusBadge").classList.remove("live");
+    setControlsDisabled(true);
+  }
+
+  function handleLiveTelemetry(event) {
+    const raw = new TextDecoder().decode(event.target.value);
+    const d = JSON.parse(raw);
+
+    const pmEl = document.getElementById("pm25Val");
+    pmEl.innerText = d.pm25.toFixed(1);
+    pmEl.style.color = d.pm25 <= 15 ? "#22c55e" : (d.pm25 <= 35 ? "#f59e0b" : "#ef4444");
+
+    document.getElementById("pmOtherSub").innerText = `PM1: ${d.pm1.toFixed(0)} | PM10: ${d.pm10.toFixed(0)}`;
+    document.getElementById("rpmVal").innerText = d.rpm;
+    document.getElementById("lvlSub").innerText = `Level: ${d.lvl} / 10 (${d.lvl * 10}%)`;
+    document.getElementById("cadrVal").innerText = `${d.cadr} m³/h`;
+    const eff = d.pwr > 0.1 ? (d.cadr / d.pwr).toFixed(1) : "0.0";
+    document.getElementById("effSub").innerText = `${eff} CADR/W`;
+    document.getElementById("pwrVal").innerText = `${d.pwr.toFixed(1)} W`;
+    document.getElementById("ncSub").innerText = `NC2.5: ${d.nc25} #/cm³`;
+
+    isAuto = d.auto === 1;
+    document.getElementById("autoBtn").innerText = `Auto-CADR: ${isAuto ? "ON" : "OFF"}`;
+    document.getElementById("levelSlider").value = d.lvl;
+    document.getElementById("sliderLabel").innerText = `${d.lvl} / 10`;
+
+    ["btn0", "btn3", "btn6", "btn9"].forEach(id => document.getElementById(id).classList.remove("active-preset"));
+    const activeBtn = document.getElementById("btn" + d.lvl);
+    if (activeBtn) activeBtn.classList.add("active-preset");
+
+    pmHistory.push(d.pm25);
+    if (pmHistory.length > 60) pmHistory.shift();
+    drawChart();
+
+    csvRows.push(`${new Date().toISOString()},LIVE,${d.pm1},${d.pm25},${d.pm10},${d.nc25},${d.rpm},${d.pwr},${d.cadr},${d.lvl}`);
+    document.getElementById("logCount").innerText = `${csvRows.length - 1} logged rows`;
+  }
+
+  function handleHistoryPacket(event) {
+    const raw = new TextDecoder().decode(event.target.value);
+    const h = JSON.parse(raw);
+    csvRows.push(`uptime_${h.t}s,FLASH_SYNC,,${h.p2},,,,${h.r},,,${h.l}`);
+    document.getElementById("logCount").innerText = `${csvRows.length - 1} logged rows (synced)`;
+  }
+
+  async function toggleAuto() {
+    if (!controlChar) return;
+    isAuto = !isAuto;
+    await controlChar.writeValue(new TextEncoder().encode(`AUTO:${isAuto ? 1 : 0}`));
+  }
+
+  async function sendLevel(lvl) {
+    if (!controlChar) return;
+    await controlChar.writeValue(new TextEncoder().encode(`LVL:${lvl}`));
+  }
+
+  async function requestFlashSync() {
+    if (!controlChar) return;
+    await controlChar.writeValue(new TextEncoder().encode("SYNC"));
+  }
+
+  function drawChart() {
+    const c = document.getElementById("chart");
+    const ctx = c.getContext("2d");
+    ctx.clearRect(0, 0, c.width, c.height);
+    if (pmHistory.length < 2) return;
+
+    const maxVal = Math.max(35, ...pmHistory);
+    ctx.strokeStyle = "#22c55e";
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    pmHistory.forEach((v, i) => {
+      const x = (i / (pmHistory.length - 1)) * (c.width - 20) + 10;
+      const y = c.height - 15 - ((v / maxVal) * (c.height - 30));
+      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+
+  function downloadCSV() {
+    const blob = new Blob([csvRows.join("\n")], { type: "text/csv" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `nurturepure_cadr_log_${Date.now()}.csv`;
+    a.click();
+  }
+</script>
+</body>
+</html>
